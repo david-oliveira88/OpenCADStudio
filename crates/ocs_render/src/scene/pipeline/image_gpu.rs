@@ -127,9 +127,14 @@ impl ImageGpu {
     ) -> Vec<Self> {
         let mut slots = rustc_hash::FxHashMap::default();
         let mut groups: Vec<Vec<&ImageModel>> = Vec::new();
-        for (index, model) in models.iter().enumerate() {
+        // The sharp part of a zoomed-in image draws after the whole
+        // pictures, each alone: its triangles are already placed.
+        let overlays = models.iter().filter_map(|model| model.overlay.as_deref());
+        for (index, model) in models.iter().chain(overlays).enumerate() {
+            let model: &ImageModel = model;
             let key = model
                 .render_instance
+                .filter(|_| index < models.len())
                 .map(|instance| (true, instance.source_id))
                 .unwrap_or((false, index as u64));
             let slot = *slots.entry(key).or_insert_with(|| {

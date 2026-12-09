@@ -2042,6 +2042,7 @@ mod tests {
                 ],
                 pixelated: true,
                 use_alpha: true,
+                overlay: None,
             },
             clips: Vec::new(),
             raster_fade: 0,

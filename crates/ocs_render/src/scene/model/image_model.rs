@@ -127,6 +127,11 @@ pub struct ImageModel {
     /// Pixel alpha applies. A raster image whose transparency is off draws
     /// every pixel opaque in its stored colour.
     pub use_alpha: bool,
+    /// The part of a region-decoded image the view shows sharper, read again
+    /// from the file: its own texture and triangles, drawn over this model,
+    /// whose triangles leave that part out. The whole picture's texture is
+    /// then shared by every placement and view, and only the part changes.
+    pub overlay: Option<Arc<ImageModel>>,
 }
 
 /// The colour adjustments an underlay's content is drawn with over
@@ -266,6 +271,7 @@ impl ImageModel {
             use_alpha: img
                 .flags
                 .contains(document::entities::ImageDisplayFlags::TRANSPARENCY_ON),
+            overlay: None,
         })
     }
 }
@@ -273,9 +279,6 @@ impl ImageModel {
 /// Most pixels of the sharp region of a zoomed-in raster image (the view
 /// with its margin, `RasterScale`); past it the region takes a coarser level.
 const IMAGE_REGION_PIXELS: u64 = 4096 * 4096;
-/// Longest side of the whole picture kept under a sharp region: it shows
-/// while a pan reaches past the region, until the next one is drawn.
-const IMAGE_BACKDROP_SIDE: usize = 2048;
 
 /// A part of an image read again for a view: the source pixels
 /// (`[x, y, w, h]`), the output size, and the part as picture UV.
@@ -383,6 +386,7 @@ fn image_view_region(
 
 /// `pixels` (`width × height` RGBA) reduced by a whole step so its longer
 /// side is at most `side`, nearest pixel.
+#[cfg(test)]
 fn reduced_pixels(
     pixels: &[u8],
     width: usize,
@@ -430,9 +434,10 @@ impl ImageModel {
     }
 
     /// `base` (the image as `from_raster_image` draws it) with the part
-    /// `region` (from `image_view_region`) read again from the file: one
-    /// texture with the whole picture reduced on top and the part below it,
-    /// and the visible triangles cut so the two never overlap.
+    /// `region` (from `image_view_region`) read again from the file. The
+    /// whole picture keeps its own texture, shared by every placement of the
+    /// reference, and draws only outside the part; the part is its own
+    /// texture in [`Self::overlay`], drawn inside it. The two never overlap.
     fn sharpened(
         base: &Self,
         img: &document::entities::RasterImage,
@@ -450,12 +455,6 @@ impl ImageModel {
                 }
             }
         }
-        let (backdrop, bw, bh) = reduced_pixels(
-            &base.pixels,
-            base.width as usize,
-            base.height as usize,
-            IMAGE_BACKDROP_SIDE,
-        );
         let (w, h) = (img.size.x, img.size.y);
         let tris_uv: Vec<[f64; 2]> = clip_triangles_px(img)
             .into_iter()
@@ -477,18 +476,18 @@ impl ImageModel {
                 pos_low,
             }
         };
-        let (pixels, width, height, verts) = atlas_with_region(
-            (&backdrop, bw, bh),
-            (&sharp_pixels, sharp.width as usize, sharp.height as usize),
-            r,
-            &tris_uv,
-            &vertex,
-        );
+        let (outside, inside) = split_at_region(r, &tris_uv, &vertex);
+        let overlay = Self {
+            pixels: Arc::new(sharp_pixels),
+            width: sharp.width,
+            height: sharp.height,
+            verts: inside,
+            overlay: None,
+            ..base.clone()
+        };
         Some(Self {
-            pixels,
-            width,
-            height,
-            verts,
+            verts: outside,
+            overlay: Some(Arc::new(overlay)),
             ..base.clone()
         })
     }
@@ -830,6 +829,7 @@ impl ImageModel {
             verts,
             pixelated: false,
             use_alpha: true,
+            overlay: None,
         }, sharpened))
     }
 }
@@ -993,6 +993,47 @@ fn atlas_with_region(
         fan(&region_rect, &inside);
     }
     (Arc::new(atlas), w as u32, h as u32, verts)
+}
+
+/// A picture's visible triangles `tris_uv` (picture UV, y up) cut at the
+/// region `r` (min u, min v, max u, max v): those outside it, textured from
+/// the whole picture, and those inside it, textured from the region's own
+/// raster. `vertex` places a picture UV point with its texture coordinate.
+fn split_at_region(
+    r: [f64; 4],
+    tris_uv: &[[f64; 2]],
+    vertex: &dyn Fn([f64; 2], [f32; 2]) -> ImageQuadVertex,
+) -> (Vec<ImageQuadVertex>, Vec<ImageQuadVertex>) {
+    let whole = |p: [f64; 2]| [p[0] as f32, (1.0 - p[1]) as f32];
+    let inside = |p: [f64; 2]| {
+        let x = (p[0] - r[0]) / (r[2] - r[0]);
+        let y = (p[1] - r[1]) / (r[3] - r[1]);
+        [x as f32, (1.0 - y) as f32]
+    };
+    let rect_ccw = |x0: f64, y0: f64, x1: f64, y1: f64| [[x0, y0], [x1, y0], [x1, y1], [x0, y1]];
+    let outside_strips = [
+        rect_ccw(-1.0, -1.0, r[0], 2.0),
+        rect_ccw(r[2], -1.0, 2.0, 2.0),
+        rect_ccw(r[0], -1.0, r[2], r[1]),
+        rect_ccw(r[0], r[3], r[2], 2.0),
+    ];
+    let region_rect = rect_ccw(r[0], r[1], r[2], r[3]);
+    let (mut outside, mut within) = (Vec::new(), Vec::new());
+    for tri in tris_uv.chunks_exact(3) {
+        let fan = |clip: &[[f64; 2]], tex: &dyn Fn([f64; 2]) -> [f32; 2], out: &mut Vec<ImageQuadVertex>| {
+            let poly = super::pdf_vector::clip_to_convex(tri, clip);
+            for k in 1..poly.len().saturating_sub(1) {
+                for p in [poly[0], poly[k], poly[k + 1]] {
+                    out.push(vertex(p, tex(p)));
+                }
+            }
+        };
+        for strip in &outside_strips {
+            fan(strip, &whole, &mut outside);
+        }
+        fan(&region_rect, &inside, &mut within);
+    }
+    (outside, within)
 }
 
 /// Visible region of an underlay page as triangles in page UV (0..1, y up):
@@ -1195,6 +1236,7 @@ impl ImageModel {
                 verts,
                 pixelated: false,
                 use_alpha: true,
+                overlay: None,
             },
             sharpened,
         ))
@@ -1332,25 +1374,28 @@ mod tests {
             image_view_region(&img, (base.width, base.height), 1.0, view).expect("a region");
         let model = ImageModel::sharpened(&base, &img, region).expect("sharpened");
         let (rw, rh) = (region.0[2] as usize, region.0[3] as usize);
-        assert_eq!(model.width as usize, bw.max(rw));
-        assert_eq!(model.height as usize, bh + 2 + rh);
-        let area: f64 = model
-            .verts
-            .chunks_exact(3)
-            .map(|t| {
-                let (a, b, c) = (t[0].pos, t[1].pos, t[2].pos);
-                f64::from((b[0] - a[0]) * (c[1] - a[1]) - (c[0] - a[0]) * (b[1] - a[1])).abs() / 2.0
-            })
-            .sum();
+        assert!(
+            Arc::ptr_eq(&model.pixels, &base.pixels),
+            "the whole picture keeps its shared texture"
+        );
+        let overlay = model.overlay.as_deref().expect("the part is its own layer");
+        assert_eq!((overlay.width as usize, overlay.height as usize), (rw, rh));
+        let area = |verts: &[ImageQuadVertex]| -> f64 {
+            verts
+                .chunks_exact(3)
+                .map(|t| {
+                    let (a, b, c) = (t[0].pos, t[1].pos, t[2].pos);
+                    f64::from((b[0] - a[0]) * (c[1] - a[1]) - (c[0] - a[0]) * (b[1] - a[1])).abs()
+                        / 2.0
+                })
+                .sum()
+        };
+        let covered = area(&model.verts) + area(&overlay.verts);
         let whole = f64::from(w) * f64::from(h);
-        assert!((area - whole).abs() < whole * 1e-4, "{area} vs {whole}");
+        assert!((covered - whole).abs() < whole * 1e-4, "{covered} vs {whole}");
         // A point in the part samples the file's pixel there.
-        let (tw, th) = (model.width as f32, model.height as f32);
-        let part = model
-            .verts
-            .chunks_exact(3)
-            .find(|t| t.iter().all(|v| v.uv[1] * th >= (bh + 2) as f32))
-            .expect("a triangle in the part");
+        let (tw, th) = (overlay.width as f32, overlay.height as f32);
+        let part = overlay.verts.chunks_exact(3).next().expect("a triangle in the part");
         let mid = |f: &dyn Fn(&ImageQuadVertex) -> f32| part.iter().map(f).sum::<f32>() / 3.0;
         let (tx, ty) = (
             (mid(&|v| v.uv[0]) * tw) as usize,
@@ -1360,7 +1405,7 @@ mod tests {
             mid(&|v| v.pos[0]) as usize,
             h as usize - 1 - mid(&|v| v.pos[1]) as usize,
         );
-        let texel = &model.pixels[(ty * model.width as usize + tx) * 4..][..4];
+        let texel = &overlay.pixels[(ty * overlay.width as usize + tx) * 4..][..4];
         let file = &full[(fy * w as usize + fx) * 4..][..4];
         let near = texel.iter().zip(file).all(|(a, b)| a.abs_diff(*b) <= 40);
         assert!(near, "texel {texel:?} vs file {file:?}");

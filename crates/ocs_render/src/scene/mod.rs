@@ -8268,7 +8268,12 @@ impl Scene {
             }
             match self.models.images.get(&entity) {
                 Some(fresh) => {
-                    if !Arc::ptr_eq(&model.pixels, &fresh.pixels) {
+                    let same_overlay = match (&model.overlay, &fresh.overlay) {
+                        (None, None) => true,
+                        (Some(a), Some(b)) => Arc::ptr_eq(&a.pixels, &b.pixels),
+                        _ => false,
+                    };
+                    if !Arc::ptr_eq(&model.pixels, &fresh.pixels) || !same_overlay {
                         model.file_path = fresh.file_path.clone();
                         model.pixels = Arc::clone(&fresh.pixels);
                         model.width = fresh.width;
@@ -8282,10 +8287,25 @@ impl Scene {
                             .then(|| image_clone_placement(fresh, model))
                             .flatten();
                         model.verts.clone_from(&fresh.verts);
+                        model.overlay = fresh.overlay.as_ref().map(|overlay| {
+                            let mut overlay = (**overlay).clone();
+                            overlay.draw_depth = model.draw_depth;
+                            overlay.opacity = model.opacity;
+                            overlay.pixelated = model.pixelated;
+                            overlay.render_instance = model.render_instance;
+                            overlay.entity = model.entity;
+                            Arc::new(overlay)
+                        });
                         if let Some(place) = place {
                             for vertex in &mut model.verts {
                                 let point = place(split_sum(vertex.pos, vertex.pos_low));
                                 (vertex.pos, vertex.pos_low) = split_f64(point);
+                            }
+                            if let Some(overlay) = model.overlay.as_mut() {
+                                for vertex in &mut Arc::make_mut(overlay).verts {
+                                    let point = place(split_sum(vertex.pos, vertex.pos_low));
+                                    (vertex.pos, vertex.pos_low) = split_f64(point);
+                                }
                             }
                         }
                     }
@@ -8517,19 +8537,25 @@ impl Scene {
                             (point.z - corner[2] as f64) as f32,
                         ];
                     }
-                    for vertex in &mut placed.verts {
-                        let point = document::types::Vector3::new(
-                            vertex.pos[0] as f64 + vertex.pos_low[0] as f64,
-                            vertex.pos[1] as f64 + vertex.pos_low[1] as f64,
-                            vertex.pos[2] as f64 + vertex.pos_low[2] as f64,
-                        );
-                        let point = context.transform.apply(point);
-                        vertex.pos = [point.x as f32, point.y as f32, point.z as f32];
-                        vertex.pos_low = [
-                            (point.x - vertex.pos[0] as f64) as f32,
-                            (point.y - vertex.pos[1] as f64) as f32,
-                            (point.z - vertex.pos[2] as f64) as f32,
-                        ];
+                    let place = |verts: &mut Vec<crate::scene::model::image_model::ImageQuadVertex>| {
+                        for vertex in verts {
+                            let point = document::types::Vector3::new(
+                                vertex.pos[0] as f64 + vertex.pos_low[0] as f64,
+                                vertex.pos[1] as f64 + vertex.pos_low[1] as f64,
+                                vertex.pos[2] as f64 + vertex.pos_low[2] as f64,
+                            );
+                            let point = context.transform.apply(point);
+                            vertex.pos = [point.x as f32, point.y as f32, point.z as f32];
+                            vertex.pos_low = [
+                                (point.x - vertex.pos[0] as f64) as f32,
+                                (point.y - vertex.pos[1] as f64) as f32,
+                                (point.z - vertex.pos[2] as f64) as f32,
+                            ];
+                        }
+                    };
+                    place(&mut placed.verts);
+                    if let Some(overlay) = placed.overlay.as_mut() {
+                        place(&mut Arc::make_mut(overlay).verts);
                     }
                     let matrix = &context.transform.matrix.m;
                     let linear = [
@@ -8562,6 +8588,14 @@ impl Scene {
                     placed.opacity *= 0.3;
                 }
                 placed.draw_depth = context.draw_depth(handle, depth_map.as_ref());
+                if let Some(overlay) = placed.overlay.as_mut() {
+                    let overlay = Arc::make_mut(overlay);
+                    overlay.draw_depth = placed.draw_depth;
+                    overlay.opacity = placed.opacity;
+                    overlay.pixelated = placed.pixelated;
+                    overlay.render_instance = placed.render_instance;
+                    overlay.entity = placed.entity;
+                }
                 models.push(collect(placed, context, entity));
             },
         );
